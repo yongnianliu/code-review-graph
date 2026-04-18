@@ -356,11 +356,12 @@ def get_all_tracked_files(
         result = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            text=False,
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
         )
-        return [f.strip() for f in result.stdout.splitlines() if f.strip()]
+        stdout = result.stdout.decode("utf-8", errors="replace")
+        return [f.strip() for f in stdout.splitlines() if f.strip()]
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return []
 
