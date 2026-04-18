@@ -330,7 +330,7 @@ _UE_CLASS_MACRO_RE = re.compile(
     r"""(?:[^()"]*"""           # plain chars
     r"""|"[^"]*" """            # quoted string
     r"""|\((?:[^()"]*|"[^"]*")*\)"""  # one level of nested parens
-    r""")*\)\s*\n?""",
+    r""")*\)\s*\r?\n?""",
     re.VERBOSE,
 )
 # GENERATED_BODY(), GENERATED_UCLASS_BODY(), GENERATED_USTRUCT_BODY(),
@@ -346,7 +346,7 @@ _UE_MEMBER_MACRO_RE = re.compile(
     r"""(?:[^()"]*"""
     r"""|"[^"]*" """
     r"""|\((?:[^()"]*|"[^"]*")*\)"""
-    r""")*\)\s*\n?""",
+    r""")*\)\s*\r?\n?""",
     re.VERBOSE,
 )
 # DECLARE_DELEGATE_*, DECLARE_DYNAMIC_*, DECLARE_MULTICAST_*, DECLARE_EVENT*,
@@ -362,13 +362,18 @@ _UE_DECLARE_MACRO_RE = re.compile(
     r"""(?:[^()"]*"""
     r"""|"[^"]*" """
     r"""|\((?:[^()"]*|"[^"]*")*\)"""
-    r""")*\)\s*;?\s*\n?""",
+    r""")*\)\s*;?\s*\r?\n?""",
     re.VERBOSE,
 )
 # API export macros: "class MYPROJECT_API AMyActor" → "class AMyActor"
-# Matches <IDENTIFIER>_API between class/struct keyword and class name.
+# Also handles standalone *_API on its own line (e.g. before DECLARE_LOG_CATEGORY_EXTERN).
 _UE_API_MACRO_RE = re.compile(
     r"\b(class|struct)\s+\w+_API\b",
+)
+# Standalone *_API that is NOT preceded by class/struct — remove it entirely.
+# Must run after the class/struct variant above.
+_UE_STANDALONE_API_RE = re.compile(
+    r"(?<!\w)\b\w+_API\b\s*",
 )
 
 
@@ -419,6 +424,8 @@ def _preprocess_engine_macros(source: bytes, language: str) -> tuple[bytes, bool
         text = _UE_DECLARE_MACRO_RE.sub("", text)
         # Remove API export macros: "class MYPROJECT_API" → "class"
         text = _UE_API_MACRO_RE.sub(r"\1", text)
+        # Remove any remaining standalone *_API tokens (e.g. before DECLARE macros)
+        text = _UE_STANDALONE_API_RE.sub("", text)
 
     return text.encode("utf-8"), True
 
