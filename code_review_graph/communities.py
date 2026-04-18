@@ -696,13 +696,18 @@ def store_communities(
             )
             community_id = cursor.lastrowid
 
-            # Batch update community_id on member nodes
+            # Batch update community_id on member nodes.
+            # Chunk the IN clause to stay under SQLite's default
+            # SQLITE_MAX_VARIABLE_NUMBER limit (999).  The first
+            # placeholder is community_id, so we use batches of 900.
             member_qns = comm.get("members", [])
-            if member_qns:
-                placeholders = ",".join("?" * len(member_qns))
+            _BATCH = 900
+            for bi in range(0, len(member_qns), _BATCH):
+                chunk = member_qns[bi:bi + _BATCH]
+                placeholders = ",".join("?" * len(chunk))
                 conn.execute(
                     f"UPDATE nodes SET community_id = ? WHERE qualified_name IN ({placeholders})",  # nosec B608
-                    [community_id] + member_qns,
+                    [community_id] + chunk,
                 )
             count += 1
 
