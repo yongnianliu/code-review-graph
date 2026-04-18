@@ -294,6 +294,135 @@ _CALL_TYPES: dict[str, list[str]] = {
     "julia": ["call_expression"],
 }
 
+# ---------------------------------------------------------------------------
+# Engine reflection macro preprocessing (Piccolo, UE4/UE5, etc.)
+# ---------------------------------------------------------------------------
+# These macros replace or decorate the standard C++ class/struct keywords,
+# preventing tree-sitter from recognising class definitions.  We normalise
+# them to plain C++ *before* parsing so the AST contains proper
+# class_specifier / struct_specifier nodes with base_class_clause.
+
+# -- Piccolo engine macros --
+# CLASS(Name : public Base, Flags) { ... }
+# CLASS(Name, Flags) { ... }
+_PICCOLO_CLASS_INHERIT_RE = re.compile(
+    r"\bCLASS\s*\(\s*(\w+)\s*:\s*(public\s+[\w:]+(?:\s*,\s*public\s+[\w:]+)*)\s*,\s*\w+\s*\)",
+)
+_PICCOLO_CLASS_PLAIN_RE = re.compile(
+    r"\bCLASS\s*\(\s*(\w+)\s*,\s*\w+\s*\)",
+)
+# REFLECTION_TYPE(Name) and REFLECTION_BODY(Name) — remove entirely
+_PICCOLO_REFLECTION_RE = re.compile(
+    r"\b(?:REFLECTION_TYPE|REFLECTION_BODY)\s*\(\s*\w+\s*\)\s*;?",
+)
+# META(Enable) — remove
+_PICCOLO_META_RE = re.compile(
+    r"\bMETA\s*\([^)]*\)",
+)
+
+# -- Unreal Engine macros --
+# UCLASS(...), USTRUCT(...), UINTERFACE(...), UENUM(...) — placed *before*
+# class/struct keyword on a separate line or same line.  Remove entire macro call.
+# Handles nested parens and quoted strings:
+#   UCLASS(meta=(DisplayName="My Actor"))
+_UE_CLASS_MACRO_RE = re.compile(
+    r"""\b(?:UCLASS|USTRUCT|UINTERFACE|UENUM)\s*\("""
+    r"""(?:[^()"]*"""           # plain chars
+    r"""|"[^"]*" """            # quoted string
+    r"""|\((?:[^()"]*|"[^"]*")*\)"""  # one level of nested parens
+    r""")*\)\s*\n?""",
+    re.VERBOSE,
+)
+# GENERATED_BODY(), GENERATED_UCLASS_BODY(), GENERATED_USTRUCT_BODY(),
+# GENERATED_IINTERFACE_BODY()
+_UE_GENERATED_BODY_RE = re.compile(
+    r"\b(?:GENERATED_BODY|GENERATED_UCLASS_BODY|GENERATED_USTRUCT_BODY"
+    r"|GENERATED_IINTERFACE_BODY)\s*\(\s*\)\s*;?",
+)
+# UPROPERTY(...), UFUNCTION(...), UMETA(...), UPARAM(...) — remove the macro,
+# keep the member/parameter declaration that follows.
+_UE_MEMBER_MACRO_RE = re.compile(
+    r"""\b(?:UPROPERTY|UFUNCTION|UMETA|UPARAM)\s*\("""
+    r"""(?:[^()"]*"""
+    r"""|"[^"]*" """
+    r"""|\((?:[^()"]*|"[^"]*")*\)"""
+    r""")*\)\s*\n?""",
+    re.VERBOSE,
+)
+# DECLARE_DELEGATE_*, DECLARE_DYNAMIC_*, DECLARE_MULTICAST_*, DECLARE_EVENT*,
+# DECLARE_LOG_CATEGORY_EXTERN — these expand to complex non-standard C++ that
+# confuses tree-sitter.  Remove the entire line.
+_UE_DECLARE_MACRO_RE = re.compile(
+    r"""\b(?:DECLARE_DELEGATE|DECLARE_MULTICAST_DELEGATE"""
+    r"""|DECLARE_DYNAMIC_DELEGATE|DECLARE_DYNAMIC_MULTICAST_DELEGATE"""
+    r"""|DECLARE_DYNAMIC_MULTICAST_SPARSE_DELEGATE"""
+    r"""|DECLARE_EVENT"""
+    r"""|DECLARE_LOG_CATEGORY_EXTERN|DEFINE_LOG_CATEGORY)"""
+    r"""(?:_\w+)?\s*\("""
+    r"""(?:[^()"]*"""
+    r"""|"[^"]*" """
+    r"""|\((?:[^()"]*|"[^"]*")*\)"""
+    r""")*\)\s*;?\s*\n?""",
+    re.VERBOSE,
+)
+# API export macros: "class MYPROJECT_API AMyActor" → "class AMyActor"
+# Matches <IDENTIFIER>_API between class/struct keyword and class name.
+_UE_API_MACRO_RE = re.compile(
+    r"\b(class|struct)\s+\w+_API\b",
+)
+
+
+def _preprocess_engine_macros(source: bytes, language: str) -> tuple[bytes, bool]:
+    """Expand engine reflection macros to standard C++ for tree-sitter.
+
+    Currently supports:
+    - Piccolo engine: CLASS(), REFLECTION_TYPE(), REFLECTION_BODY(), META()
+    - Unreal Engine 4/5: UCLASS(), USTRUCT(), UENUM(), UINTERFACE(),
+      UPROPERTY(), UFUNCTION(), GENERATED_BODY(), *_API export macros
+
+    Returns ``(processed_source, had_macros)`` — *had_macros* is True when
+    engine-specific macros were found and replaced.  The caller can use this
+    to promote a ``.h`` file from the ``c`` parser to ``cpp``.
+    """
+    if language not in ("c", "cpp"):
+        return source, False
+
+    # Quick check: skip files that don't contain any known macros
+    has_piccolo = b"CLASS(" in source and b"REFLECTION_TYPE(" in source
+    has_ue = (
+        b"UCLASS(" in source or b"USTRUCT(" in source
+        or b"UENUM(" in source or b"UINTERFACE(" in source
+        or b"GENERATED_BODY()" in source
+    )
+    if not has_piccolo and not has_ue:
+        return source, False
+
+    text = source.decode("utf-8", errors="replace")
+
+    if has_piccolo:
+        # CLASS(Foo : public Bar, Flags) → class Foo : public Bar
+        text = _PICCOLO_CLASS_INHERIT_RE.sub(r"class \1 : \2", text)
+        # CLASS(Foo, Flags) → class Foo
+        text = _PICCOLO_CLASS_PLAIN_RE.sub(r"class \1", text)
+        # Remove REFLECTION_TYPE(...), REFLECTION_BODY(...), META(...)
+        text = _PICCOLO_REFLECTION_RE.sub("", text)
+        text = _PICCOLO_META_RE.sub("", text)
+
+    if has_ue:
+        # Remove UCLASS(...), USTRUCT(...), etc. — *before* the class keyword
+        text = _UE_CLASS_MACRO_RE.sub("", text)
+        # Remove GENERATED_BODY() / GENERATED_UCLASS_BODY() etc. inside class body
+        text = _UE_GENERATED_BODY_RE.sub("", text)
+        # Remove UPROPERTY(...), UFUNCTION(...), UMETA(...), UPARAM(...) before members
+        text = _UE_MEMBER_MACRO_RE.sub("", text)
+        # Remove DECLARE_DELEGATE_*(...), DECLARE_DYNAMIC_*(...), DECLARE_EVENT(...), etc.
+        text = _UE_DECLARE_MACRO_RE.sub("", text)
+        # Remove API export macros: "class MYPROJECT_API" → "class"
+        text = _UE_API_MACRO_RE.sub(r"\1", text)
+
+    return text.encode("utf-8"), True
+
+
 # Patterns that indicate a test function
 _TEST_PATTERNS = [
     re.compile(r"^test_"),
@@ -424,6 +553,17 @@ class CodeParser:
         parser = self._get_parser(language)
         if not parser:
             return [], []
+
+        # Pre-process engine reflection macros (Piccolo, UE4, etc.)
+        # so tree-sitter sees standard C++ class definitions.
+        # When macros are found in a .h file parsed as "c", promote to "cpp"
+        # so that class_specifier nodes are recognised.
+        source, had_engine_macros = _preprocess_engine_macros(source, language)
+        if had_engine_macros and language == "c":
+            language = "cpp"
+            parser = self._get_parser(language)
+            if not parser:
+                return [], []
 
         tree = parser.parse(source)
         nodes: list[NodeInfo] = []
