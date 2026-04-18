@@ -27,6 +27,7 @@ _QUERY_PATTERNS = {
     "children_of": "Find all nodes contained in a file or class",
     "tests_for": "Find all tests for a given function or class",
     "inheritors_of": "Find all classes that inherit from a given class",
+    "parents_of": "Find all parent classes/interfaces that a given class inherits from",
     "file_summary": "Get a summary of all nodes in a file",
 }
 
@@ -300,6 +301,30 @@ def query_graph(
                         child = store.get_node(e.source_qualified)
                         if child:
                             results.append(node_to_dict(child))
+                        edges_out.append(edge_to_dict(e))
+
+        elif pattern == "parents_of":
+            # Find parent classes: follow INHERITS/IMPLEMENTS edges where
+            # this class is the *source* (child → parent).
+            for e in store.get_edges_by_source(qn):
+                if e.kind in ("INHERITS", "IMPLEMENTS"):
+                    parent = store.get_node(e.target_qualified)
+                    if parent:
+                        results.append(node_to_dict(parent))
+                    edges_out.append(edge_to_dict(e))
+            # Fallback: INHERITS targets are often unqualified names
+            # (e.g. "UBackpackBaseItem" instead of "file.h::UBackpackBaseItem").
+            # Try resolving them via search.
+            if not results and node:
+                for e in store.get_edges_by_source(qn):
+                    if e.kind in ("INHERITS", "IMPLEMENTS"):
+                        parent_candidates = store.search_nodes(
+                            e.target_qualified, limit=5,
+                        )
+                        for p in parent_candidates:
+                            if p.kind == "Class" and p.name == e.target_qualified:
+                                results.append(node_to_dict(p))
+                                break
                         edges_out.append(edge_to_dict(e))
 
         elif pattern == "file_summary":

@@ -220,6 +220,7 @@ def query_graph_tool(
     - children_of: Find nodes contained in a file or class
     - tests_for: Find tests for the target
     - inheritors_of: Find classes inheriting from the target
+    - parents_of: Find parent classes/interfaces the target inherits from
     - file_summary: Get all nodes in a file
 
     Args:
