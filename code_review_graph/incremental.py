@@ -259,21 +259,21 @@ def _git_branch_info(repo_root: Path) -> tuple[str, str]:
     try:
         result = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True, text=True,
+            capture_output=True, text=False,
             cwd=str(repo_root), timeout=_GIT_TIMEOUT,
         )
-        if result.returncode == 0:
-            branch = result.stdout.strip()
+        if result.returncode == 0 and result.stdout:
+            branch = result.stdout.decode("utf-8", errors="replace").strip()
     except (subprocess.TimeoutExpired, FileNotFoundError):
         pass
     try:
         result = subprocess.run(
             ["git", "rev-parse", "HEAD"],
-            capture_output=True, text=True,
+            capture_output=True, text=False,
             cwd=str(repo_root), timeout=_GIT_TIMEOUT,
         )
-        if result.returncode == 0:
-            sha = result.stdout.strip()
+        if result.returncode == 0 and result.stdout:
+            sha = result.stdout.decode("utf-8", errors="replace").strip()
     except (subprocess.TimeoutExpired, FileNotFoundError):
         pass
     return branch, sha
@@ -290,7 +290,7 @@ def get_changed_files(repo_root: Path, base: str = "HEAD~1") -> list[str]:
         result = subprocess.run(
             ["git", "diff", "--name-only", base, "--"],
             capture_output=True,
-            text=True,
+            text=False,
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
         )
@@ -299,11 +299,12 @@ def get_changed_files(repo_root: Path, base: str = "HEAD~1") -> list[str]:
             result = subprocess.run(
                 ["git", "diff", "--name-only", "--cached"],
                 capture_output=True,
-                text=True,
+                text=False,
                 cwd=str(repo_root),
                 timeout=_GIT_TIMEOUT,
             )
-        files = [f.strip() for f in result.stdout.splitlines() if f.strip()]
+        stdout = (result.stdout or b"").decode("utf-8", errors="replace")
+        files = [f.strip() for f in stdout.splitlines() if f.strip()]
         return files
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return []
@@ -315,12 +316,13 @@ def get_staged_and_unstaged(repo_root: Path) -> list[str]:
         result = subprocess.run(
             ["git", "status", "--porcelain"],
             capture_output=True,
-            text=True,
+            text=False,
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
         )
+        stdout = (result.stdout or b"").decode("utf-8", errors="replace")
         files = []
-        for line in result.stdout.splitlines():
+        for line in stdout.splitlines():
             if len(line) > 3:
                 entry = line[3:].strip()
                 # Handle renamed files: "R  old -> new"
