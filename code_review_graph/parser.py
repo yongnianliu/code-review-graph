@@ -572,6 +572,18 @@ class CodeParser:
             if not parser:
                 return [], []
 
+        # Promote .h files from "c" to "cpp" when C++ keywords are present.
+        # tree-sitter-c does not recognise class/namespace/template, so the
+        # AST would lose structural information without this promotion.
+        if language == "c" and (
+            b"\nclass " in source or b"\nnamespace " in source
+            or b"\ntemplate" in source
+        ):
+            language = "cpp"
+            parser = self._get_parser(language)
+            if not parser:
+                return [], []
+
         tree = parser.parse(source)
         nodes: list[NodeInfo] = []
         edges: list[EdgeInfo] = []
@@ -1348,6 +1360,24 @@ class CodeParser:
                 child, source, language, file_path, nodes, edges,
                 enclosing_class, import_map, defined_names,
                 _depth,
+            ):
+                continue
+
+            # --- C/C++ method & function declarations (header files) ---
+            # In C/C++ headers, member method declarations appear as
+            # ``field_declaration`` (inside a class body) or ``declaration``
+            # (at file scope) containing a ``function_declarator`` child.
+            # These are *not* ``function_definition`` nodes (which have a
+            # compound_statement body), so the generic Functions block above
+            # does not match them.  Detect the function_declarator and emit
+            # a Function node so that header-only methods are indexed.
+            if (
+                language in ("c", "cpp")
+                and node_type in ("field_declaration", "declaration")
+                and self._extract_cpp_declaration(
+                    child, source, language, file_path, nodes, edges,
+                    enclosing_class, import_map, defined_names, _depth,
+                )
             ):
                 continue
 
@@ -2408,6 +2438,105 @@ class CodeParser:
             import_map=import_map, defined_names=defined_names,
             _depth=_depth + 1,
         )
+        return True
+
+    def _extract_cpp_declaration(
+        self,
+        child,
+        source: bytes,
+        language: str,
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+        import_map: Optional[dict[str, str]],
+        defined_names: Optional[set[str]],
+        _depth: int,
+    ) -> bool:
+        """Extract a C/C++ function *declaration* (no body) as a Function node.
+
+        In header files, member method declarations appear as
+        ``field_declaration`` (inside a class) or ``declaration`` (at file
+        scope).  Both contain a ``function_declarator`` child when the
+        declaration is for a function/method rather than a data member.
+
+        Returns True if the child was handled (function declaration found).
+        """
+        # Find the function_declarator child — its presence distinguishes
+        # a method declaration from a plain data-member declaration.
+        # For return-by-reference (``const T& Foo(...)``), the tree is:
+        #   field_declaration > reference_declarator > function_declarator
+        # Similarly, return-by-pointer (``T* Foo(...)``):
+        #   field_declaration > pointer_declarator > function_declarator
+        func_declarator = None
+        for sub in child.children:
+            if sub.type == "function_declarator":
+                func_declarator = sub
+                break
+            if sub.type in ("reference_declarator", "pointer_declarator"):
+                for inner in sub.children:
+                    if inner.type == "function_declarator":
+                        func_declarator = inner
+                        break
+                if func_declarator is not None:
+                    break
+        if func_declarator is None:
+            return False
+
+        # Extract the name from the function_declarator.
+        name = self._get_name(child, language, "function")
+        if not name:
+            return False
+
+        is_test = _is_test_function(name, file_path)
+        kind = "Test" if is_test else "Function"
+        qualified = self._qualify(name, file_path, enclosing_class)
+
+        # Parameters live inside the function_declarator's parameter_list.
+        params = self._get_params(func_declarator, language, source)
+
+        # Return type: the type specifier(s) before the function_declarator.
+        ret_type = self._get_return_type(child, language, source)
+        if ret_type is None:
+            # C/C++ return types are typically primitive_type, type_identifier,
+            # or template_type nodes that appear before the function_declarator.
+            for sub in child.children:
+                if sub is func_declarator:
+                    break
+                if sub.type in (
+                    "primitive_type", "type_identifier", "template_type",
+                    "sized_type_specifier", "qualified_identifier",
+                ):
+                    ret_type = sub.text.decode("utf-8", errors="replace")
+
+        node = NodeInfo(
+            kind=kind,
+            name=name,
+            file_path=file_path,
+            line_start=child.start_point[0] + 1,
+            line_end=child.end_point[0] + 1,
+            language=language,
+            parent_name=enclosing_class,
+            params=params,
+            return_type=ret_type,
+            is_test=is_test,
+        )
+        nodes.append(node)
+
+        # CONTAINS edge
+        container = (
+            self._qualify(enclosing_class, file_path, None)
+            if enclosing_class
+            else file_path
+        )
+        edges.append(EdgeInfo(
+            kind="CONTAINS",
+            source=container,
+            target=qualified,
+            file_path=file_path,
+            line=child.start_point[0] + 1,
+        ))
+
         return True
 
     def _extract_imports(
@@ -3472,11 +3601,15 @@ class CodeParser:
                 if child.type == "package" and child.text != b"package":
                     return child.text.decode("utf-8", errors="replace")
         # For C/C++/Objective-C: function names are inside
-        # function_declarator / pointer_declarator. Check these first to
-        # avoid matching the return type_identifier as the function name.
+        # function_declarator / pointer_declarator / reference_declarator.
+        # Check these first to avoid matching the return type_identifier
+        # as the function name.
         if language in ("c", "cpp", "objc") and kind == "function":
             for child in node.children:
-                if child.type in ("function_declarator", "pointer_declarator"):
+                if child.type in (
+                    "function_declarator", "pointer_declarator",
+                    "reference_declarator",
+                ):
                     result = self._get_name(child, language, kind)
                     if result:
                         return result
@@ -3517,6 +3650,9 @@ class CodeParser:
             if child.type in (
                 "identifier", "name", "type_identifier", "property_identifier",
                 "simple_identifier", "constant",
+                # C/C++: inside class bodies, function_declarator uses
+                # field_identifier rather than plain identifier.
+                "field_identifier",
             ):
                 return child.text.decode("utf-8", errors="replace")
         # For Go type declarations, look for type_spec

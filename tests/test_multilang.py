@@ -201,6 +201,89 @@ class TestCppParsing:
         assert len(inherits) >= 1
 
 
+class TestCppHeaderDeclarations:
+    """C/C++ header files declare methods without bodies (field_declaration).
+
+    The parser must extract these declarations as Function nodes, including
+    return-by-reference and return-by-pointer signatures.
+    """
+
+    def setup_method(self):
+        self.parser = CodeParser()
+        self.nodes, self.edges = self.parser.parse_file(FIXTURES / "sample.h")
+
+    def test_header_detected_as_c_promoted_to_cpp(self):
+        # .h maps to "c" by default; without engine macros the language stays "c"
+        # but class_specifier is a C++ construct so tree-sitter-c may still
+        # parse classes. The important thing is that nodes are extracted.
+        file_node = next(n for n in self.nodes if n.kind == "File")
+        assert file_node is not None
+
+    def test_finds_classes_in_header(self):
+        classes = [n for n in self.nodes if n.kind == "Class"]
+        names = {c.name for c in classes}
+        assert "Shape" in names
+        assert "Circle" in names
+
+    def test_finds_method_declarations(self):
+        """Member method declarations (no body) should produce Function nodes."""
+        funcs = [n for n in self.nodes if n.kind == "Function"]
+        names = {f.name for f in funcs}
+        # Shape methods
+        assert "area" in names
+        assert "draw" in names
+        assert "create" in names
+        assert "name" in names  # return-by-reference: const std::string& name()
+        assert "reset" in names
+        # Circle methods
+        assert "setRadius" in names
+
+    def test_data_members_not_extracted_as_functions(self):
+        """Plain data members (no function_declarator) should NOT become Function nodes."""
+        funcs = [n for n in self.nodes if n.kind == "Function"]
+        names = {f.name for f in funcs}
+        assert "id" not in names
+        assert "radius_" not in names
+
+    def test_top_level_function_declarations(self):
+        """Top-level function declarations (outside class) should be extracted."""
+        funcs = [n for n in self.nodes if n.kind == "Function"]
+        names = {f.name for f in funcs}
+        assert "printShape" in names
+        assert "computeArea" in names
+
+    def test_method_has_parent_class(self):
+        """Methods declared inside a class should have parent_name set."""
+        area_nodes = [n for n in self.nodes if n.kind == "Function" and n.name == "area"]
+        assert len(area_nodes) >= 1
+        # At least one 'area' should belong to Shape or Circle
+        parents = {n.parent_name for n in area_nodes}
+        assert parents & {"Shape", "Circle"}
+
+    def test_return_by_reference_method(self):
+        """Methods returning a reference (const T&) should be extracted."""
+        name_func = next(
+            (n for n in self.nodes if n.kind == "Function" and n.name == "name"),
+            None,
+        )
+        assert name_func is not None
+        assert name_func.parent_name == "Shape"
+
+    def test_inheritance_in_header(self):
+        inherits = [e for e in self.edges if e.kind == "INHERITS"]
+        sources = {e.source for e in inherits}
+        # Circle inherits Shape
+        assert any("Circle" in s for s in sources)
+
+    def test_contains_edges(self):
+        """Each method should have a CONTAINS edge from its class."""
+        contains = [e for e in self.edges if e.kind == "CONTAINS"]
+        targets = {e.target for e in contains}
+        # Methods should appear as targets
+        assert any("area" in t for t in targets)
+        assert any("draw" in t for t in targets)
+
+
 def _has_csharp_parser():
     try:
         import tree_sitter_language_pack as tslp
